@@ -181,6 +181,11 @@ the launcher version, kernel version and dtoverlays commit for every image.
   directly, and `/boot/firmware/user-data` is no longer written. `tweaks` sets
   `/etc/hostname` and the `127.0.1.1` line in `/etc/hosts` to `CZ_HOSTNAME`
   (the base image otherwise boots as `kali-raspberry-pi`).
+- **LCD backlight.** It's a pwm-backlight on m5ioe1 whose sysfs `brightness`
+  is root-only. Raspberry Pi OS ships `60-backlight.rules` to hand it to group
+  `video`, but Kali doesn't, so APPLaunch failed with "backlight write failed"
+  and the brightness keys did nothing. `drivers` installs the rule in
+  `/etc/udev/rules.d`.
 - **Fonts.** M5's apps load Noto CJK by absolute path
   (`/usr/share/fonts/opentype/noto/NotoSansCJK-*.ttc`), so `fonts-noto-cjk`
   is installed.
@@ -197,6 +202,7 @@ Tested on a v5 board with the image as built by this script:
 |---|---|
 | LCD splash, APPLaunch, lock screen, keypad | |
 | Onboard WiFi, Bluetooth, battery gauge, 5V GPIO, Settings | |
+| LCD brightness (keys + Settings) | fixed by `60-backlight.rules`; confirmed live, not yet on a fresh build |
 | Camera (imx219) | live preview via the private libcamera |
 | Compass and the other APPLaunch apps | |
 | LoRa-1262 cap | SX1262 initialises, radio + frequency shown |

@@ -565,6 +565,14 @@ ACTION!="remove", SUBSYSTEM=="drm", KERNEL=="card*", \
   ENV{ID_PATH}=="platform-3f204000.spi-cs-0", \
   TAG-="master-of-seat"
 EOF
+    # The LCD backlight is a pwm-backlight on m5ioe1. Its sysfs brightness is
+    # root-only, so APPLaunch (running as kali) gets "backlight write failed"
+    # and the brightness keys do nothing. M5's image fixes it with this rule
+    # from Raspberry Pi OS (/usr/lib/udev/rules.d/60-backlight.rules), which
+    # Kali doesn't ship. kali is in group video (stage_packages).
+    cat > "$KALI_ROOT/etc/udev/rules.d/60-backlight.rules" <<'EOF'
+SUBSYSTEM=="backlight", ACTION=="add", RUN+="/bin/chgrp video $sys$devpath/brightness", RUN+="/bin/chmod g+w $sys$devpath/brightness"
+EOF
 
     # panel_mipi_dbi_m doesn't reliably coldplug-autoload (every other CZ
     # driver does); APPLaunch needs /dev/fb_lcd at startup, so force it.
@@ -1616,6 +1624,7 @@ stage_verify() {
     for f in etc/udev/rules.d/99-cardputer-zero-lcd.rules \
              etc/udev/rules.d/99-cardputer-zero-keyboard.rules \
              etc/udev/rules.d/99-ignore-i2c-key.rules \
+             etc/udev/rules.d/60-backlight.rules \
              usr/lib/udev/rules.d/zz-cardputerzero-hdmi-display.rules \
              usr/lib/udev/rules.d/60-cardputerzero-leds.rules \
              usr/lib/tmpfiles.d/cardputerzero-leds.conf; do
