@@ -17,7 +17,7 @@ Raspberry Pi image.
 | Kernel | stock Raspberry Pi `6.18.39+rpt-rpi-v8` .debs from archive.raspberrypi.com — the exact set M5 pins and tests |
 | CZ drivers + overlays | [m5stack/m5stack-linux-dtoverlays] @ `7551854`, compiled inside the image against that kernel (panel, keypad, ES8389 audio + machine driver, bq27220, BMI270/BMM150, m5ioe1, gpio-forwarder, powerfail) |
 | CM0 WiFi firmware | Raspberry Pi `firmware-brcm80211` (the BCM43439 NVRAM with `boardflags3=0x04000000`) |
-| Launcher + apps | [CardputerZero/launcher] `0.6.105` + 13 first-party app releases (Camera, Music, Piano, Recorder, Files, Compass, IR-Chat, IR-Remote, Cap-CC1101 ×2, Cap-LoRa-1262 ×2, Keyboard-Guide) |
+| Launcher + apps | [CardputerZero/launcher] `0.6.111` + 13 first-party app releases (Camera, Music, Piano, Recorder, Files, Compass, IR-Chat, IR-Remote, Cap-CC1101 ×2, Cap-LoRa-1262 ×2, Keyboard-Guide) |
 | Camera userspace | Raspberry Pi's libcamera `0.7.2+rpt20261009` (+ libpisp, tflite) and Debian trixie's boost 1.83 / absl, in a private tree used only by the Camera app |
 | Boot splash, LCD→HDMI mirror | `splash.bmp`, `fb-mirror.py` from CardputerZero/pi-gen |
 
@@ -33,6 +33,9 @@ Raspberry Pi image.
 # One-time host setup (Arch/Manjaro)
 sudo pacman -S qemu-user-static qemu-user-static-binfmt git
 
+# One-time host setup (Debian/Ubuntu) — notes below
+sudo apt install qemu-user-static git parted xz-utils zstd curl
+
 # Build (downloads everything into ./cache and the Kali .xz on first run)
 sudo ./graft.sh
 
@@ -42,6 +45,26 @@ sudo FLASH_DEV=/dev/sdX ./graft.sh flash
 # Optional: put your ssh pubkey on the card (image itself stays generic)
 sudo DEPLOY_SSH_DEV=/dev/sdX ./graft.sh deploy-ssh
 ```
+
+### Debian / Ubuntu hosts
+
+Tested on Debian 13 (trixie), amd64: `sudo ./graft.sh check` passes and an
+arm64 binary runs in a chroot. A full build hasn't been run there yet. Ubuntu
+should work the same way but is untested.
+
+- `qemu-user-static` is all the emulation you need. On trixie it's a
+  transitional package that pulls in `qemu-user` (now statically linked) and
+  `qemu-user-binfmt`, which registers aarch64 with systemd-binfmt using the
+  `F` (fix-binary) flag the chroot stages rely on. Check with
+  `cat /proc/sys/fs/binfmt_misc/qemu-aarch64`: `flags:` must contain `F`.
+  If that file is missing, run `sudo systemctl restart systemd-binfmt`.
+- `e2fsck`, `resize2fs`, `losetup`, `blkid`, `blockdev` live in `/usr/sbin`
+  and come with the base system (e2fsprogs, util-linux). They aren't on a
+  normal user's `PATH`, which is fine: graft.sh re-runs itself under sudo.
+- Budget ~30 GB free disk: the 3.2 GB Kali `.xz`, the expanded image grown
+  by `GROW_GB`, plus `cache/`.
+- Run it on bare metal or a full VM. Containers and WSL1 lack loop devices /
+  binfmt_misc.
 
 On the device:
 - **LCD**: APPLaunch, driven by the built-in keyboard.
@@ -66,14 +89,14 @@ Run any subset, e.g. `sudo ./graft.sh configs verify`. The default is `all`.
 | `kernel` | chroot: purge nexmon's `brcmfmac` DKMS, install + hold the RPi 6.18.39 kernel/headers, put kernel8.img / CM0 dtb / overlays / initramfs8 on the FAT; install RPi's CM0 WiFi firmware |
 | `drivers` | chroot: build m5stack-linux-dtoverlays (`make CONFIG_CARDPUTERO_V0_5=y install`), udev seat rules, panel autoload, gpio group |
 | `boot` | `config.txt`, `cmdline.txt`, LCD splash |
-| `configs` | glycin, X input-ignore + no-glamor, lightdm autologin, consoles, ALSA, gpsd, zram, Realtek blacklist |
-| `packages` | chroot: LXDE, lightdm, pipewire-pulse, fbset, gpsd, Noto CJK fonts, …; patch + build `88XXau` for 6.18; kali user/groups (incl. `spi`); memory diet |
+| `configs` | glycin, X input-ignore + no-glamor, lightdm autologin, Xsession `has_option` shim, consoles, ALSA, gpsd, zram, Realtek blacklist |
+| `packages` | chroot: LXDE, lightdm, pipewire-pulse, fbset, gpsd, Noto CJK fonts, …; patch + build `88XXau` for 6.18; kali user/groups (incl. `spi`); memory diet; 1080p wallpaper, Openbox menu path, QTerminal on the panel |
 | `apps` | chroot: real `apt install` of APPLaunch + apps; linger for `kali`; fb-mirror; private RPi libcamera + `camera_app` wrapper |
-| `tweaks` | NetworkManager, hostname + `/etc/hosts`, first-boot rootfs grow |
-| `verify` | ~100 checks on the finished image |
+| `tweaks` | NetworkManager, hostname + `/etc/hosts`, first-boot rootfs grow; clear SSH host keys + machine-id so each card gets its own |
+| `verify` | ~90 checks on the finished image |
 | `flash` | `FLASH_DEV=/dev/sdX` — guarded `dd` to a removable card |
 | `deploy-ssh` | `DEPLOY_SSH_DEV=/dev/sdX` — pubkey into `/home/kali/.ssh` |
-| `drift` | Compare our launcher/kernel/driver/Kali pins against upstream's latest |
+| `drift` | Compare our launcher/kernel/driver/Kali pins against M5's latest stable image, the launcher's newest release, and Kali's newest ARM release |
 | `shell` | Mount + chroot binds + interactive shell |
 | `fresh` | Delete the output .img (next run starts from the .xz) |
 
@@ -88,13 +111,18 @@ re-run on an existing image silently keeps the old package set.
 All pins live at the top of `graft.sh`. Run `sudo ./graft.sh drift` to see what
 M5's latest stable image uses. The release notes on CardputerZero/pi-gen list
 the launcher version, kernel version and dtoverlays commit for every image.
+APPLaunch often releases between images, so `drift` also reports the newest
+`launcher-v*` release (and any newer prerelease) directly.
 
 - **Kernel**: copy the v8 lines of pi-gen's
   `stage0/02-firmware/files/kernel-packages.sha256` into `KERNEL_DEBS`, set `KVER`,
   then run `sudo ./graft.sh fresh all`. The drivers must be rebuilt against the
   new headers.
 - **Drivers**: `DTOVERLAYS_COMMIT`.
-- **Apps**: URL + sha256 in `CZ_DEBS`.
+- **Apps / launcher**: URL + sha256 in `CZ_DEBS`. `apps` reinstalls the pins
+  on every run, so a re-run on an existing image picks up a bump. Check a new
+  launcher's `NEEDED` libraries, not just its `Depends`: 0.6.111 started
+  linking `libcurl.so.4` without declaring it (`verify` checks for it).
 - **Kali**: `KALI_VER` + `KALI_SHA256` (from that release's `SHA256SUMS`).
 
 ## Environment overrides
@@ -104,11 +132,12 @@ the launcher version, kernel version and dtoverlays commit for every image.
 | `KALI_VER`, `KALI_URL`, `KALI_SHA256`, `KALI_XZ` | 2026.3 | Kali base image |
 | `OUT_IMG` | `KALI_XZ` minus `.xz` | Output image |
 | `CACHE` | `./cache` | Download cache |
-| `DTOVERLAYS_COMMIT` | `7551854…` | Driver source revision |
+| `KVER` | `6.18.39+rpt-rpi-v8` | Kernel version (must match `KERNEL_DEBS`) |
+| `DTOVERLAYS_REPO`, `DTOVERLAYS_COMMIT` | m5stack repo, `7551854…` | Driver source + revision |
 | `CZ_HOSTNAME` | `cardputerzero-kali` | Hostname |
 | `GROW_GB` | `4` | Extra GiB in the rootfs (first boot grows it to fill the card anyway) |
 | `FLASH_DEV` | — | Target for `flash` |
-| `DEPLOY_SSH_DEV`, `DEPLOY_SSH_PUBKEY` | —, `~/.ssh/id_ed25519.pub` | `deploy-ssh` |
+| `DEPLOY_SSH_DEV`, `DEPLOY_SSH_PUBKEY` | —, `~/.ssh/id_ed25519.pub`, else first `~/.ssh/id_*.pub` (`~` = the user who ran sudo) | `deploy-ssh` |
 
 ---
 
@@ -153,6 +182,30 @@ the launcher version, kernel version and dtoverlays commit for every image.
   sandbox is bypassed and its thumbnailers diverted, because they livelock or
   pile up on aarch64. Xorg uses no glamor (V3D `-ENOMEM` on
   512 MB).
+- **HDMI desktop wallpaper.** Kali's 3840×2160 `kali-glitch-16x9.jpg` decodes
+  to ~33 MB and failed to load while the LXDE session was starting, leaving a
+  black desktop (a later `pcmanfm --set-wallpaper` worked). `packages` makes a
+  1920×1080 copy (`cz-kali-glitch-1920x1080.jpg`, via ImageMagick from the
+  base image) and points `/etc/xdg/pcmanfm/LXDE/pcmanfm.conf` at it. Confirmed
+  after a reboot on hardware (applied live, not yet on a fresh build).
+- **LXDE session cleanups.** Kali's LightDM wrapper (`/etc/lightdm/Xsession`)
+  sources `/etc/X11/Xsession.d/*` without defining `has_option`, so every login
+  logged "has_option: command not found"; `configs` adds
+  `00cz-has-option`. `openbox-lxde-session`'s `rc.xml` points at a menu file
+  that doesn't exist; `packages` repoints it at `/etc/xdg/openbox/LXDE/menu.xml`.
+  The remaining `GLib-GIO-CRITICAL … GFileInfo created without …` spam in
+  `~/.cache/lxsession/LXDE/run.log` is upstream libfm and harmless.
+- **LXPanel.** QTerminal sits between the file manager and browser on the
+  launchbar (patched into `/etc/xdg/lxpanel/LXDE/panels/panel`). lxpanel loads
+  *every* file in that `panels/` directory as a panel, so never leave a backup
+  copy there: a second, stacked panel blanks the bar.
+- **Per-device identity.** `tweaks` deletes `/etc/ssh/ssh_host_*` and leaves
+  `/etc/machine-id` empty, so cards flashed from one image don't share SSH
+  host keys. Kali's `regenerate-ssh-host-keys.service` makes new keys on first
+  boot. The machine-id is deliberately empty rather than `uninitialized` (what
+  M5's pi-gen writes): on Kali, first-boot semantics would pull in
+  `systemd-firstboot`, which prompts on the console for timezone and root
+  password.
 - **Bluetooth stays enabled.** The CM0's CYW4343A2 (hci0) works, and
   APPLaunch polls bluez every 2 s. Masking `bluetooth.service` while the
   `dbus-org.bluez.service` alias remains made every poll log "failed to load
@@ -265,6 +318,14 @@ Tested on a v5 board with the image as built by this script:
   than 500 ms. Re-record with a short tap.
 - **Everything is "permission denied" after boot**: `/` lost mode 755. Run
   `chmod 755 /`.
+- **HDMI desktop is black (icons, no wallpaper)**: check the `wallpaper=` line
+  in `/etc/xdg/pcmanfm/LXDE/pcmanfm.conf` *and*
+  `~/.config/pcmanfm/LXDE/desktop-items-0.conf` (the per-user one wins), and
+  that `GLYCIN_SANDBOX_MECHANISM=not-sandboxed` is in `/etc/environment`. If
+  `DISPLAY=:0 pcmanfm --set-wallpaper=<file>` works live, the load is failing
+  only at session start.
+- **Panel missing or blank on HDMI**: `ls /etc/xdg/lxpanel/LXDE/panels/` and
+  `~/.config/lxpanel/LXDE/panels/` should each hold at most the one `panel` file.
 
 ## Lineage
 

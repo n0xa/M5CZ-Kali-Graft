@@ -95,7 +95,7 @@ fb-mirror.desktop|6ddf944f334f2a3211dfffee4b053411c9c9848a31f3467141924c663adf76
 # Raspberry Pi's patched libcamera; it's a factory QA tool anyway).
 # Format: slug|url|sha256. Pin + bump deliberately.
 CZ_DEBS="
-launcher|https://github.com/CardputerZero/launcher/releases/download/launcher-v0.6.105/applaunch_0.6.105-m5stack1_arm64.deb|a38cffde9cb4d60f4ff2d6c95323c64f66cc705fdf315b0550e123ca7b5a9544
+launcher|https://github.com/CardputerZero/launcher/releases/download/launcher-v0.6.111/applaunch_0.6.111-m5stack1_arm64.deb|8b1097120bd1abb3e264674e5f25a7bc715a2495ecd2cc008002b6dcc277c2b2
 camera|https://github.com/CardputerZero/Camera/releases/download/v1.0.3/Camera_1.0.3_m5stack1_arm64.deb|1f0f0394d3d850762db840ae4c0f3fc242c55b1eb8c8367fba0f8daa39f94330
 music|https://github.com/CardputerZero/Music/releases/download/v1.0.0/m5cardputerzero-music_0.1.7_m5stack1_arm64.deb|32f3a9e55ad9b3304d6cd64da0386b9cbc57cd2a318d32cf382e1187329b1146
 piano|https://github.com/CardputerZero/Piano/releases/download/v1.0.0/m5cardputerzero-piano_0.1.1_m5stack1_arm64.deb|5d33167dda81648ca6e6b631fc5584b88e016f7b32dedb107adc1a193cb5f89f
@@ -171,6 +171,16 @@ require_root() {
         log "Re-executing under sudo..."
         exec sudo -E "$BASH" "$0" "$@"
     fi
+}
+
+# part_dev <disk> <n>: partition n's device node. Disks whose name ends in a
+# digit (mmcblk0, nvme0n1, loop0) insert a "p": /dev/mmcblk0p2; others don't:
+# /dev/sdc2.
+part_dev() {
+    case "$1" in
+        *[0-9]) echo "${1}p$2" ;;
+        *)      echo "$1$2" ;;
+    esac
 }
 
 require_cmds() {
@@ -325,7 +335,7 @@ stage_check() {
     require_cmds xz parted partprobe e2fsck resize2fs blkid losetup ar tar zstd \
                  mountpoint truncate curl git sha256sum strings lsblk blockdev
     [[ -x /usr/bin/qemu-aarch64-static ]] \
-        || err "qemu-aarch64-static not installed. Run: sudo pacman -S qemu-user-static qemu-user-static-binfmt"
+        || err "qemu-aarch64-static not installed. Arch: sudo pacman -S qemu-user-static qemu-user-static-binfmt  |  Debian/Ubuntu: sudo apt install qemu-user-static"
     [[ -e /proc/sys/fs/binfmt_misc/qemu-aarch64 ]] \
         || err "binfmt_misc qemu-aarch64 not registered. Try: sudo systemctl restart systemd-binfmt"
     ok "Host tooling OK"
@@ -712,6 +722,42 @@ xset -dpms
 xset s noblank
 EOF
 
+    # Kali's LightDM session wrapper (/etc/lightdm/Xsession, from
+    # kali-defaults-desktop) sources /etc/X11/Xsession.d/* but, unlike Debian's
+    # /etc/X11/Xsession, never defines has_option(). Every login then logs
+    # "has_option: command not found" from 30x11-common_xresources,
+    # 75dbus_dbus-launch and 90x11-common_ssh-agent, and their option checks
+    # silently read as false. Define it first (00 sorts ahead of 20…), reading
+    # Xsession.options exactly as Debian's Xsession does. Guarded so a session
+    # started via /etc/X11/Xsession keeps its own definition. Enabling the
+    # options is safe here: pam_systemd already exports DBUS_SESSION_BUS_ADDRESS
+    # (so no dbus-launch), and the ssh-agent snippet only edits $STARTUP, which
+    # the Kali wrapper ignores (it runs `exec $@`).
+    mkdir -p "$KALI_ROOT/etc/X11/Xsession.d"
+    cat > "$KALI_ROOT/etc/X11/Xsession.d/00cz-has-option" <<'EOF'
+# Provided by the Cardputer Zero graft: has_option() for wrappers that lack it.
+if ! type has_option >/dev/null 2>&1; then
+  OPTIONFILE=${OPTIONFILE:-/etc/X11/Xsession.options}
+  OPTIONS="$(
+    if [ -r "$OPTIONFILE" ]; then
+      cat "$OPTIONFILE"
+    fi
+    if [ -d /etc/X11/Xsession.options.d ]; then
+      run-parts --list --regex '\.conf$' /etc/X11/Xsession.options.d | xargs -d '\n' cat
+    fi
+  )"
+  has_option() {
+    # Ensure that a later no-foo overrides an earlier foo
+    if [ "$(echo "$OPTIONS" | grep -Eo "^(no-)?$1\>" | tail -n 1)" = "$1" ]; then
+      return 0
+    else
+      return 1
+    fi
+  }
+fi
+EOF
+    chmod 644 "$KALI_ROOT/etc/X11/Xsession.d/00cz-has-option"
+
     # fbcon is fully suppressed via the kernel cmdline `fbcon=map:99` in
     # write_cmdline_txt — that's race-free against st7789v_m5stack binding
     # after our userspace runs. No userspace service needed; clean up any
@@ -937,13 +983,14 @@ EOF
 
 # ── stage_packages: chroot into the rootfs and apt-install the desktop stack ──
 #
-# Requires qemu-user-static + qemu-user-static-binfmt on the host, and
+# Requires qemu-user-static (+ qemu-user-static-binfmt on Arch; Debian's
+# qemu-user-static pulls in qemu-user-binfmt) on the host, and
 # systemd-binfmt to have registered /proc/sys/fs/binfmt_misc/qemu-aarch64
 # with the F (fix-binary) flag so the interpreter survives chroot.
 # Bump PACKAGES_REV whenever stage_packages changes (new package, group,
 # unit policy, …): the skip sentinel below only trusts an image stamped with
 # the current revision, so an older image re-runs the whole stage.
-PACKAGES_REV=2
+PACKAGES_REV=3
 PACKAGES_STAMP=/var/lib/cz-graft/packages.rev
 
 stage_packages() {
@@ -1235,11 +1282,14 @@ for pkg in raspi-firmware firmware-brcm80211 firmware-nexmon \
 done
 ldconfig
 
-# Disable glycin's image THUMBNAILERS + the SVG loader. Two related upstream
-# glycin bugs bite this aarch64/Pi-Zero-2-W combo, both as bwrap+seccomp
-# livelocks at 100% CPU:
-#   1) glycin-svg livelocks single-shot — pcmanfm's desktop spawns it to
-#      thumbnail one SVG icon and a render thread spins forever.
+# Disable glycin's image THUMBNAILERS. Upstream glycin bugs bite this
+# aarch64/Pi-Zero-2-W combo as bwrap+seccomp livelocks at 100% CPU:
+#   1) glycin-svg livelocked single-shot under the bwrap sandbox. That one is
+#      cured by GLYCIN_SANDBOX_MECHANISM=not-sandboxed (stage_configs); the svg
+#      *loader* must stay ENABLED. With it diverted, gdk-pixbuf can't load any
+#      SVG, GTK's fallback to Adwaita's SVG-only image-missing fails too, and
+#      gtkiconhelper.c asserts -> pcmanfm/lxpanel abort (every "Properties"
+#      dialog restarted the desktop + taskbar).
 #   2) ANY glycin thumbnailer (image-rs, heif, jxl, svg) PILES UP when a file
 #      manager browses a directory of images: one bwrap+loader is forked per
 #      file, each wedges + holds ~50-60 MB, and on the 512 MB CM0 a few hundred
@@ -1248,15 +1298,19 @@ ldconfig
 #      live: a wardrive left running overnight pulled glycin-image-rs into this
 #      pileup. Kismet survived (it's a system unit), but the desktop session
 #      died and the UI falsely read "stopped".
-# Fix: divert EVERY glycin thumbnailer (kills the pileup trigger) plus the svg
-# *loader* conf.d (kills the single-shot icon livelock). The non-svg loader
-# conf.d entries are left in place so glycin-image-rs still paints the JPEG
-# wallpaper single-shot (it doesn't livelock that way; only repeated
-# thumbnailing piles up). Diverts are durable across apt upgrades + reversible.
-for f in $(ls /usr/share/thumbnailers/glycin-*.thumbnailer 2>/dev/null) \
-         $(ls /usr/share/glycin-loaders/*/conf.d/glycin-svg.conf 2>/dev/null); do
+# Fix: divert EVERY glycin thumbnailer (kills the pileup trigger). All loader
+# conf.d entries stay in place so icons and the JPEG wallpaper load
+# single-shot (only repeated thumbnailing piles up). Diverts are durable
+# across apt upgrades + reversible.
+for f in $(ls /usr/share/thumbnailers/glycin-*.thumbnailer 2>/dev/null); do
     if [ -e "$f" ]; then
         dpkg-divert --rename --divert "$f.disabled" --add "$f" || true
+    fi
+done
+# Undo the old svg-loader divert if this rootfs carries it (see 1) above).
+for f in /usr/share/glycin-loaders/*/conf.d/glycin-svg.conf; do
+    if dpkg-divert --list "$f" 2>/dev/null | grep -q .; then
+        dpkg-divert --rename --remove "$f" || true
     fi
 done
 
@@ -1314,10 +1368,63 @@ systemctl enable gpsd.socket
 # points at /etc/alternatives/desktop-background — which is a symlink chain
 # pcmanfm-desktop fails to render on startup (silently falls back to solid
 # black). Direct path avoids the alternatives indirection entirely.
+#
+# Point it at a 1920x1080 copy, not the 3840x2160 original. The 4K JPEG decodes
+# to ~33 MB, and at login (with everything starting at once on the 512 MB CM0)
+# that load fails and the desktop comes up black. The same file loads fine via
+# `pcmanfm --set-wallpaper` once the session settles. 1080p is ~8 MB decoded
+# and matches the HDMI mode anyway. ImageMagick ships in the Kali base image;
+# without it we fall back to the original.
+WP_SRC=/usr/share/backgrounds/kali/kali-glitch-16x9.jpg
+WP=/usr/share/backgrounds/kali/cz-kali-glitch-1920x1080.jpg
+IM=$(command -v magick || command -v convert || true)
+if [ -n "$IM" ] && [ -f "$WP_SRC" ]; then
+    "$IM" "$WP_SRC" -resize '1920x1080^' -gravity center -extent 1920x1080 \
+        -strip -quality 90 "$WP" || rm -f "$WP"
+fi
+[ -s "$WP" ] || WP=$WP_SRC
 PCMANFM_CONF=/etc/xdg/pcmanfm/LXDE/pcmanfm.conf
 if [ -f "$PCMANFM_CONF" ]; then
-    sed -i 's|^wallpaper=.*|wallpaper=/usr/share/backgrounds/kali/kali-glitch-16x9.jpg|' "$PCMANFM_CONF"
+    sed -i "s|^wallpaper=.*|wallpaper=$WP|" "$PCMANFM_CONF"
 fi
+# A per-user desktop-items file (left by a prior boot of this rootfs)
+# overrides the system default, so retarget it too.
+for f in /home/kali/.config/pcmanfm/LXDE/desktop-items-*.conf; do
+    [ -f "$f" ] && sed -i "s|^wallpaper=.*|wallpaper=$WP|" "$f"
+done
+
+# openbox-lxde-session's rc.xml loads its menu from
+# /usr/share/lxde/openbox/menu.xml, which no package ships here ("Unable to
+# find a valid menu file" on every login). The same package installs the menu
+# at /etc/xdg/openbox/LXDE/menu.xml, so point at that. Openbox copies rc.xml to
+# ~/.config/openbox/lxde-rc.xml on first login, so fix an existing copy too.
+OB_MENU=/etc/xdg/openbox/LXDE/menu.xml
+if [ -f "$OB_MENU" ]; then
+    for f in /etc/xdg/openbox/LXDE/rc.xml /home/kali/.config/openbox/lxde-rc.xml; do
+        [ -f "$f" ] && sed -i "s|<file>/usr/share/lxde/openbox/menu.xml</file>|<file>$OB_MENU</file>|" "$f"
+    done
+fi
+
+# LXPanel launchbar: add a QTerminal button between the file manager
+# (pcmanfm) and web browser buttons. The default layout is lxde-common's
+# /etc/xdg/lxpanel/LXDE/panels/panel (used until the user saves panel prefs,
+# which writes ~/.config/lxpanel/LXDE/panels/panel); patch an existing
+# per-user copy too. Idempotent: skipped if the button is already there.
+for f in /etc/xdg/lxpanel/LXDE/panels/panel /home/kali/.config/lxpanel/LXDE/panels/panel; do
+    if [ -f "$f" ] && ! grep -q 'id=qterminal\.desktop' "$f"; then
+        awk '
+            { print }
+            /^[[:space:]]*id=pcmanfm\.desktop[[:space:]]*$/ { inbtn = 1; next }
+            inbtn && /^[[:space:]]*}[[:space:]]*$/ {
+                print "        Button {"
+                print "            id=qterminal.desktop"
+                print "        }"
+                inbtn = 0
+            }
+        ' "$f" > "$f.cz-tmp" && cat "$f.cz-tmp" > "$f"
+        rm -f "$f.cz-tmp"
+    fi
+done
 
 # Default x-session-manager → LXDE (not XFCE). Affects `startx` from a tty
 # login, lightdm's default greeter session pick, etc. Kali installs both
@@ -1547,6 +1654,27 @@ RUNIT
         "$KALI_ROOT/etc/systemd/system/multi-user.target.wants/cz-firstboot-resize.service"
     ok "First-boot rootfs-resize service installed + enabled"
 
+    # 5. Per-device identity. Every card flashed from one image must get its
+    #    own SSH host keys and machine-id, or they all share them (same host
+    #    key fingerprint everywhere = trivially MITM-able once one is known).
+    #    Package installs in the chroot stages (openssh-server's postinst,
+    #    systemd) can leave either behind, so clear both last.
+    #  - Host keys: Kali's regenerate-ssh-host-keys.service runs `ssh-keygen -A`
+    #    before ssh.service, but only when no /etc/ssh/ssh_host_*_key exists.
+    #  - machine-id: EMPTY file, not M5 pi-gen's "uninitialized". Per
+    #    machine-id(5), empty => a fresh ID is generated at boot without
+    #    first-boot semantics; "uninitialized" (or a missing file) makes it a
+    #    first boot, and Kali pulls systemd-firstboot.service into sysinit.target,
+    #    which would prompt on the console for timezone + root password.
+    #  - /var/lib/dbus/machine-id stays (or becomes) a symlink to it, as on Debian.
+    rm -f "$KALI_ROOT"/etc/ssh/ssh_host_*
+    : > "$KALI_ROOT/etc/machine-id"
+    chmod 444 "$KALI_ROOT/etc/machine-id"
+    if [[ -e "$KALI_ROOT/var/lib/dbus/machine-id" && ! -L "$KALI_ROOT/var/lib/dbus/machine-id" ]]; then
+        ln -sf /etc/machine-id "$KALI_ROOT/var/lib/dbus/machine-id"
+    fi
+    ok "SSH host keys + machine-id cleared (regenerated per device on first boot)"
+
     ok "Tweaks applied"
 }
 
@@ -1756,6 +1884,32 @@ EOF
         || vfail "Xorg no-glamor config missing"
     grep -q '^wallpaper=/usr/share/backgrounds/kali/' "$KALI_ROOT/etc/xdg/pcmanfm/LXDE/pcmanfm.conf" 2>/dev/null \
         || vfail "pcmanfm.conf wallpaper not pointing at Kali bg"
+    local wp
+    wp=$(sed -n 's/^wallpaper=//p' "$KALI_ROOT/etc/xdg/pcmanfm/LXDE/pcmanfm.conf" 2>/dev/null | head -1)
+    [[ -s "$KALI_ROOT$wp" ]] || vfail "pcmanfm.conf wallpaper file $wp missing"
+    [[ "$wp" == */cz-kali-glitch-1920x1080.jpg ]] \
+        || warn "wallpaper is not the 1080p copy (ImageMagick missing?) — 4K may fail to load at login"
+    [[ -f "$KALI_ROOT/etc/X11/Xsession.d/00cz-has-option" ]] \
+        || vfail "Xsession.d has_option shim missing"
+    grep -q '<file>/etc/xdg/openbox/LXDE/menu.xml</file>' "$KALI_ROOT/etc/xdg/openbox/LXDE/rc.xml" 2>/dev/null \
+        || vfail "openbox LXDE rc.xml menu path not fixed"
+    grep -A3 'id=pcmanfm\.desktop' "$KALI_ROOT/etc/xdg/lxpanel/LXDE/panels/panel" 2>/dev/null \
+        | grep -q 'id=qterminal\.desktop' \
+        || vfail "LXPanel launchbar missing QTerminal button after pcmanfm"
+
+    # Per-device identity must not be baked in (stage_tweaks clears it).
+    compgen -G "$KALI_ROOT/etc/ssh/ssh_host_*" >/dev/null \
+        && vfail "SSH host keys baked into the image (every card would share them)"
+    [[ -f "$KALI_ROOT/etc/machine-id" && ! -s "$KALI_ROOT/etc/machine-id" ]] \
+        || vfail "/etc/machine-id must exist and be empty"
+    find "$KALI_ROOT/etc/systemd/system" -path '*.wants/regenerate-ssh-host-keys.service' 2>/dev/null | grep -q . \
+        || vfail "regenerate-ssh-host-keys.service not enabled (no host keys would ever be generated)"
+
+    # APPLaunch >= 0.6.111 links libcurl.so.4 without declaring it in Depends
+    # (M5's image just happens to have it; Kali's base does too, via curl and
+    # libsystemd-shared). Catch it if that ever stops being true.
+    [[ -e "$KALI_ROOT/usr/lib/aarch64-linux-gnu/libcurl.so.4" ]] \
+        || vfail "libcurl.so.4 missing (APPLaunch needs it but doesn't Depend on it)"
     [[ -x "$KALI_ROOT/usr/local/sbin/cz-firstboot-resize.sh" ]] || vfail "cz-firstboot-resize.sh missing"
     [[ -L "$KALI_ROOT/etc/systemd/system/multi-user.target.wants/cz-firstboot-resize.service" ]] \
         || vfail "cz-firstboot-resize.service not enabled"
@@ -1801,7 +1955,8 @@ stage_fresh() {
 #
 # Usage: sudo DEPLOY_SSH_DEV=/dev/sdX [DEPLOY_SSH_PUBKEY=key.pub] ./graft.sh deploy-ssh
 #
-# Mounts /dev/sdX's rootfs partition (always p2 for our layout), writes the
+# Mounts the card's rootfs partition (always partition 2 for our layout:
+# /dev/sdX2, or /dev/mmcblk0p2 on a built-in SD reader), writes the
 # pubkey into /home/kali/.ssh/authorized_keys, unmounts. No personal creds
 # touch the .img file itself — image stays generic.
 stage_deploy_ssh() {
@@ -1813,9 +1968,14 @@ stage_deploy_ssh() {
     [[ -b "$target_dev" ]] \
         || err "Not a block device: $target_dev"
 
-    # Pubkey resolution: env var > arg > host's id_ed25519.pub
+    # Pubkey resolution: DEPLOY_SSH_PUBKEY, else the invoking user's
+    # ~/.ssh/id_ed25519.pub, else their first other ~/.ssh/id_*.pub. "~" means
+    # the user who ran sudo: under sudo, $HOME is usually root's.
     if [[ -z "$pubkey_file" ]]; then
-        for cand in "$HOME/.ssh/id_ed25519.pub" /home/axon/.ssh/id_ed25519.pub; do
+        local user_home cand
+        user_home=$(getent passwd "${SUDO_USER:-$(id -un)}" | cut -d: -f6)
+        user_home=${user_home:-$HOME}
+        for cand in "$user_home/.ssh/id_ed25519.pub" "$user_home"/.ssh/id_*.pub; do
             [[ -f "$cand" ]] && { pubkey_file=$cand; break; }
         done
     fi
@@ -1826,7 +1986,10 @@ stage_deploy_ssh() {
 
     local mnt
     mnt=$(mktemp -d -p /mnt deploy-ssh.XXXXXX)
-    mount "${target_dev}2" "$mnt"
+    local rootpart
+    rootpart=$(part_dev "$target_dev" 2)
+    [[ -b "$rootpart" ]] || { rmdir "$mnt"; err "No rootfs partition $rootpart on $target_dev"; }
+    mount "$rootpart" "$mnt"
     if ! grep -q '^kali:' "$mnt/etc/passwd"; then
         umount "$mnt"; rmdir "$mnt"
         err "No kali user in target rootfs — re-run packages stage first"
@@ -1896,6 +2059,30 @@ stage_drift() {
     ver=$(grep -oE 'applaunch_[0-9.]+' <<< "$CZ_DEBS" | head -1 | sed 's/applaunch_//')
     grep -q "APPLaunch): $ver\b" <<< "$rel" \
         && ok "launcher pin $ver matches" || warn "launcher pin $ver differs from M5's stable image"
+
+    # APPLaunch moves faster than M5's image releases, so also compare against
+    # the launcher repo's own newest launcher-v* release (stable and pre).
+    local lrel
+    lrel=$(curl -fsSL --max-time 30 'https://api.github.com/repos/CardputerZero/launcher/releases?per_page=50' 2>/dev/null \
+        | python3 -I -c '
+import json, re, sys
+best = {False: None, True: None}
+for r in json.load(sys.stdin):
+    m = re.fullmatch(r"launcher-v([0-9]+(?:\.[0-9]+)*)", r["tag_name"])
+    if r["draft"] or not m:
+        continue
+    v = tuple(int(x) for x in m.group(1).split("."))
+    for k in ({False, True} if not r["prerelease"] else {True}):
+        if best[k] is None or v > best[k]:
+            best[k] = v
+fmt = lambda v: ".".join(map(str, v)) if v else ""
+print(fmt(best[False]), fmt(best[True]))' 2>/dev/null) || lrel=""
+    if [[ -n "$lrel" ]]; then
+        local lstable=${lrel%% *} lany=${lrel##* }
+        [[ "$lstable" == "$ver" ]] && ok "launcher pin $ver is the newest launcher release" \
+            || warn "launcher $lstable released (pinned: $ver)"
+        if [[ "$lany" != "$lstable" ]]; then dim "launcher prerelease available: $lany"; fi
+    fi
     grep -q "Kernel: 1:${KVER%%+*}-" <<< "$rel" \
         && ok "kernel pin ${KVER%%+*} matches" || warn "kernel pin ${KVER%%+*} differs from M5's stable image"
     grep -q "dtoverlays @ ${DTOVERLAYS_COMMIT:0:7}" <<< "$rel" \
